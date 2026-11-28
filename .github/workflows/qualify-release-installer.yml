@@ -7,7 +7,8 @@ on:
         required: true
         default: v2.6.5-rc.1
 permissions:
-  contents: read
+  # GitHub restricts draft-release downloads to push access, even for a public repo.
+  contents: write
 jobs:
   upgrade:
     runs-on: windows-latest
