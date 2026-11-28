@@ -1,0 +1,66 @@
+name: Qualify release installer
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: Draft candidate tag to qualify
+        required: true
+        default: v2.6.5-rc.1
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        previous: [2.6.1, 2.6.2]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+      PREVIOUS_VERSION: ${{ matrix.previous }}
+    steps:
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Download authenticated draft candidate and released baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:CANDIDATE_TAG -notmatch '^v2\.6\.5-rc\.\d+$'){throw 'Only a distinct 2.6.5 release candidate is accepted.'}
+          $root=Join-Path $env:RUNNER_TEMP 'qualification-input'
+          New-Item -ItemType Directory -Force -Path "$root/old","$root/new","$root/qa" | Out-Null
+          gh release download "v$env:PREVIOUS_VERSION" --repo $env:GITHUB_REPOSITORY --pattern '*.exe' --pattern '*.sha256' --dir "$root/old"
+          if($LASTEXITCODE -ne 0){throw 'Baseline download failed.'}
+          gh release download $env:CANDIDATE_TAG --repo $env:GITHUB_REPOSITORY --pattern '*.exe' --pattern '*.sha256' --pattern '*QA*.zip' --dir "$root/new"
+          if($LASTEXITCODE -ne 0){throw 'Candidate download failed.'}
+          foreach($folder in @("$root/old","$root/new")){
+            $exe=@(Get-ChildItem -LiteralPath $folder -Filter '*.exe')
+            $digest=@(Get-ChildItem -LiteralPath $folder -Filter '*.sha256')
+            if($exe.Count -ne 1 -or $digest.Count -ne 1){throw 'Ambiguous installer or digest.'}
+            $expected=[regex]::Match((Get-Content -LiteralPath $digest[0].FullName -Raw),'[A-Fa-f0-9]{64}').Value
+            if(!$expected -or (Get-FileHash -LiteralPath $exe[0].FullName).Hash -ne $expected){throw 'Installer SHA256 mismatch.'}
+          }
+          $qa=@(Get-ChildItem -LiteralPath "$root/new" -Filter '*QA*.zip')
+          if($qa.Count -ne 1){throw 'Missing qualification scripts.'}
+          Expand-Archive -LiteralPath $qa[0].FullName -DestinationPath "$root/qa"
+      - name: Upgrade, preserve state, validate media and verify the embedded-key seal
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'qualification-input'
+          $old=(Get-ChildItem -LiteralPath "$root/old" -Filter '*.exe').FullName
+          $new=(Get-ChildItem -LiteralPath "$root/new" -Filter '*.exe').FullName
+          & "$root/qa/Qualify-InstallerUpgrade.ps1" -OldInstaller $old -NewInstaller $new -ExpectedVersion ($env:CANDIDATE_TAG.TrimStart('v')) -ProofFolder "$env:RUNNER_TEMP/qualification-proof"
+      - name: Verify uninstall refuses incomplete recovery
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'qualification-input'
+          $installer=(Get-ChildItem -LiteralPath "$root/new" -Filter '*.exe').FullName
+          & "$root/qa/Test-InstallerRecovery.ps1" -Installer $installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: qualification-from-${{ matrix.previous }}
+          path: ${{ runner.temp }}/qualification-proof
+          if-no-files-found: warn
